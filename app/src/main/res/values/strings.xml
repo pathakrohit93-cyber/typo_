@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">typo_</string>
+    <string name="header_brand_title">typo_</string>
+    <string name="header_brand_subtitle">STANDARD TYPEWRITER • PATENTED 1895</string>
+    <string name="cd_dark_mode_lamp">Toggle Dark Mode Desk Lamp</string>
+    <string name="cd_sound_toggle">Toggle Mechanical Key Sounds</string>
+    <string name="cd_manuscript_drawer">Open Manuscript Archive Drawer</string>
+    <string name="cd_new_sheet">Feed New Paper Sheet</string>
+    <string name="cd_carriage_return">Carriage Return and Line Break</string>
+    <string name="cd_ribbon_color">Switch Bichrome Ribbon Ink Color</string>
+    <string name="cd_underwood_crest">Underwood No. 5 Brass Crest</string>
+    <string name="placeholder_title">Untitled Dispatch…</string>
+    <string name="placeholder_body">Strike the keys to begin typing on the paper roll…</string>
+    <string name="label_line_break">↵ CR</string>
+    <string name="label_active_line">ACTIVE TYPING LINE</string>
+    <string name="label_col_gauge">COL</string>
+    <string name="label_line_gauge">LINE</string>
+    <string name="label_words_gauge">WORDS</string>
+    <string name="label_lamp_on">DESK LAMP ON</string>
+    <string name="label_lamp_off">DAYLIGHT</string>
+    <string name="drawer_title">MANUSCRIPT FOLIO ARCHIVE</string>
+    <string name="btn_insert_sheet">Feed Fresh Paper Sheet</string>
+    <string name="btn_line_break">↵ Line Break (CR)</string>
+    <string name="btn_bell_test">Ding Bell</string>
+    <string name="empty_archive_message">No saved dispatches in your folio yet. Feed a fresh sheet to start typing.</string>
+</resources>

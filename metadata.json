@@ -1,0 +1,6 @@
+{
+  "name": "typo_",
+  "description": "A vintage typewriter notepad with mechanical key sounds, smooth carriage slider, 3D paper roll feed, Room auto-save, and directional torch lamp dark mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
