@@ -3,6 +3,9 @@ package com.example.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import java.util.Random
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.math.PI
@@ -15,14 +18,23 @@ import kotlin.math.tanh
  * - Multi-stage physical key strike: cast-iron lever linkage thud -> steel typebar slug hitting the
  *   rubber platen roller through cotton ribbon -> oiled-steel escapement star-wheel pawl catch -> felt rest rebound.
  * - Resonant 2-pole state-variable bandpass filtering & pitch-dropping impact envelopes (zero synthetic piezo beeps).
- * - Warm analog soft-clipping (`tanh`) and polyphonic AudioTrack pool management for rapid typing.
+ * - Warm analog soft-clipping (`tanh`) and polyphonic AudioTrack pool management running on a dedicated
+ *   background HandlerThread so AudioFlinger IPC never stalls the Compose UI thread during carriage returns.
  */
 class TypewriterSoundEngine {
 
     private val sampleRate = 44100
+    @Volatile
     var isSoundEnabled: Boolean = true
 
     private val activeTracks = ConcurrentLinkedQueue<AudioTrack>()
+    private val audioHandler: Handler? = try {
+        val thread = HandlerThread("typewriter-audio", Process.THREAD_PRIORITY_AUDIO)
+        thread.start()
+        Handler(thread.looper)
+    } catch (_: Exception) {
+        null
+    }
 
     private val keyClickVariations: List<ShortArray> by lazy {
         listOf(
@@ -56,30 +68,48 @@ class TypewriterSoundEngine {
     private var ratchetStepCounter: Int = 0
     private var keyVariationCounter: Int = 0
 
+    init {
+        // Pre-warm all PCM waveforms on the background audio thread so the very first keystroke or
+        // carriage return never triggers synchronous DSP synthesis on the UI thread.
+        audioHandler?.post {
+            try {
+                keyClickVariations
+                spacebarPcm
+                backspacePcm
+                carriageReturnPcm
+                marginBellPcm
+                sliderRatchetVariations
+                carriageSlideReturnPcm
+                paperDeletePcm
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun playKeyStrike(charCode: Int = 0) {
         if (!isSoundEnabled) return
-        val index = ((charCode.coerceAtLeast(0)) + (keyVariationCounter++)) % keyClickVariations.size
-        playPcmBuffer(keyClickVariations[index])
+        val index = ((charCode.coerceAtLeast(0)) + (keyVariationCounter++)) % 8
+        dispatchAsync { playPcmBufferInternal(keyClickVariations[index]) }
     }
 
     fun playSpacebar() {
         if (!isSoundEnabled) return
-        playPcmBuffer(spacebarPcm)
+        dispatchAsync { playPcmBufferInternal(spacebarPcm) }
     }
 
     fun playBackspace() {
         if (!isSoundEnabled) return
-        playPcmBuffer(backspacePcm)
+        dispatchAsync { playPcmBufferInternal(backspacePcm) }
     }
 
     fun playCarriageReturn() {
         if (!isSoundEnabled) return
-        playPcmBuffer(carriageReturnPcm)
+        dispatchAsync { playPcmBufferInternal(carriageReturnPcm) }
     }
 
     fun playMarginBell() {
         if (!isSoundEnabled) return
-        playPcmBuffer(marginBellPcm)
+        dispatchAsync { playPcmBufferInternal(marginBellPcm) }
     }
 
     fun playSliderRatchetClick() {
@@ -87,21 +117,30 @@ class TypewriterSoundEngine {
         val now = System.currentTimeMillis()
         if (now - lastRatchetPlayedAtMs < 30L) return
         lastRatchetPlayedAtMs = now
-        val index = (ratchetStepCounter++) % sliderRatchetVariations.size
-        playPcmBuffer(sliderRatchetVariations[index])
+        val index = (ratchetStepCounter++) % 4
+        dispatchAsync { playPcmBufferInternal(sliderRatchetVariations[index]) }
     }
 
     fun playCarriageSlideReturn() {
         if (!isSoundEnabled) return
-        playPcmBuffer(carriageSlideReturnPcm)
+        dispatchAsync { playPcmBufferInternal(carriageSlideReturnPcm) }
     }
 
     fun playPaperDelete() {
         if (!isSoundEnabled) return
-        playPcmBuffer(paperDeletePcm)
+        dispatchAsync { playPcmBufferInternal(paperDeletePcm) }
     }
 
-    private fun playPcmBuffer(pcmData: ShortArray) {
+    private fun dispatchAsync(block: () -> Unit) {
+        val handler = audioHandler
+        if (handler != null) {
+            handler.post(block)
+        } else {
+            block()
+        }
+    }
+
+    private fun playPcmBufferInternal(pcmData: ShortArray) {
         try {
             // Keep active tracks bounded so rapid burst typing never exhausts AudioMixer tracks
             while (activeTracks.size > 10) {
@@ -136,8 +175,7 @@ class TypewriterSoundEngine {
             audioTrack.setNotificationMarkerPosition(pcmData.size)
             activeTracks.add(audioTrack)
 
-            audioTrack.setPlaybackPositionUpdateListener(object :
-                AudioTrack.OnPlaybackPositionUpdateListener {
+            val cleanupListener = object : AudioTrack.OnPlaybackPositionUpdateListener {
                 override fun onMarkerReached(track: AudioTrack?) {
                     if (track != null) {
                         activeTracks.remove(track)
@@ -150,7 +188,12 @@ class TypewriterSoundEngine {
                 }
 
                 override fun onPeriodicNotification(track: AudioTrack?) = Unit
-            })
+            }
+            if (audioHandler != null) {
+                audioTrack.setPlaybackPositionUpdateListener(cleanupListener, audioHandler)
+            } else {
+                audioTrack.setPlaybackPositionUpdateListener(cleanupListener)
+            }
             audioTrack.setVolume(0.68f)
             audioTrack.play()
         } catch (_: Exception) {

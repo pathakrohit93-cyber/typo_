@@ -1,16 +1,8 @@
 package com.example.ui.components
 
-import android.graphics.BlurMaskFilter
-import android.graphics.Paint
-import android.graphics.RectF
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -21,34 +13,32 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
+import androidx.compose.ui.util.lerp
 
-private val ButteryHammerRiseEasing = CubicBezierEasing(0.22f, 0.94f, 0.30f, 1.0f)
-private val ButteryHammerReturnEasing = CubicBezierEasing(0.30f, 0.0f, 0.20f, 1.0f)
-private val ButteryHammerRetriggerDipEasing = CubicBezierEasing(0.32f, 0.0f, 0.24f, 1.0f)
+// Instant upward launch at t=0 (zero startup lag) with silky deceleration into the strike apex
+private val InstantSilkyHammerRiseEasing = CubicBezierEasing(0.10f, 0.88f, 0.26f, 1.0f)
+// Smooth, natural return from apex back to the rest position
+private val SilkyHammerReturnEasing = CubicBezierEasing(0.26f, 0.08f, 0.24f, 1.0f)
 
 /**
  * Ultra-Lite, Zero-Recomposition Rounded Matte-Grey Carriage Slider (-1 Compact Scale)
- * with Merged Fine Floating Shadow, Machined End Hardware Details, and Line-Calibrated Rising 'T' Hammer:
+ * with Hardware-Accelerated Soft Floating Shadow, Machined End Hardware Details, and Line-Calibrated Rising 'T' Hammer:
  * - Reads slider X and lamp progress via lambdas strictly inside the Draw phase (zero recompositions).
- * - Merged single Gaussian-blurred fine drop shadow beneath the matte-grey shuttle and cylindrical rod
- *   replicates a clean physical air gap between the slider assembly and the E-Ink paper beneath it.
- * - Precision-machined end-mount brackets with fasteners & rubber end-stops at both rail ends,
- *   plus steel guide bushings and micro tactile grip ribs on the matte-grey slider shuttle.
- * - Supports smooth 2D movement (both horizontally across the bar and vertically down toward the bottom
- *   of the screen), managed in stationary screen coordinates by the parent canvas for zero-jitter tracking.
+ * - Uses 100% GPU-accelerated layered shadows (zero software BlurMaskFilter frame drops).
+ * - Instant-response, butter-smooth T-hammer strike animation with zero startup lag.
  */
 @Composable
 fun CarriageSliderWithLamp(
@@ -64,55 +54,36 @@ fun CarriageSliderWithLamp(
 ) {
     val density = LocalDensity.current
     val totalHeightDp = with(density) { (canvasTopHeadroomPx + 68.dp.toPx()).toDp() }
-    val capsuleBlurPx = with(density) { 6.5.dp.toPx().coerceAtLeast(1f) }
-
-    // Pre-allocated native paint & rect for a single merged fine Gaussian-blurred shadow under the slider
-    val mergedCapsuleShadowPaint = remember(capsuleBlurPx) {
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = android.graphics.Color.BLACK
-            maskFilter = BlurMaskFilter(capsuleBlurPx, BlurMaskFilter.Blur.NORMAL)
-        }
-    }
-    val shadowRectF = remember { RectF() }
 
     val hammerStrikeProgress = remember { Animatable(0f) }
     LaunchedEffect(keyStrikeSeq) {
         if (keyStrikeSeq > 0) {
             if (isWordStrike) {
-                // Continuous velocity-preserving re-trigger without any snapTo jump
-                val currentVal = hammerStrikeProgress.value
-                if (currentVal > 0.26f) {
-                    val dipDuration = (26 + (currentVal * 18f).roundToInt()).coerceIn(26, 44)
-                    hammerStrikeProgress.animateTo(
-                        targetValue = 0.16f,
-                        animationSpec = tween(
-                            durationMillis = dipDuration,
-                            easing = ButteryHammerRetriggerDipEasing
-                        )
-                    )
+                // If rapid typing catches the hammer high in its return stroke, re-launch immediately from a low ready point
+                if (hammerStrikeProgress.value > 0.22f) {
+                    hammerStrikeProgress.snapTo(0.18f)
                 }
                 hammerStrikeProgress.animateTo(
                     targetValue = 1.0f,
                     animationSpec = tween(
-                        durationMillis = 74,
-                        easing = ButteryHammerRiseEasing
+                        durationMillis = 54,
+                        easing = InstantSilkyHammerRiseEasing
                     )
                 )
                 hammerStrikeProgress.animateTo(
                     targetValue = 0f,
                     animationSpec = tween(
-                        durationMillis = 142,
-                        easing = ButteryHammerReturnEasing
+                        durationMillis = 108,
+                        easing = SilkyHammerReturnEasing
                     )
                 )
             } else if (hammerStrikeProgress.value > 0f) {
-                // When Spacebar is pressed (isWordStrike == false), do not strike; smoothly settle if mid-flight
+                // When Spacebar is pressed (isWordStrike == false), do not strike; smoothly finish returning to rest
                 hammerStrikeProgress.animateTo(
                     targetValue = 0f,
                     animationSpec = tween(
-                        durationMillis = 120,
-                        easing = ButteryHammerReturnEasing
+                        durationMillis = 85,
+                        easing = SilkyHammerReturnEasing
                     )
                 )
             }
@@ -125,223 +96,246 @@ fun CarriageSliderWithLamp(
         label = "slider_hold_visual"
     )
 
-    val infiniteTransition = rememberInfiniteTransition(label = "slider_slit_glow")
-    val lampBreathState = infiniteTransition.animateFloat(
-        initialValue = 0.97f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "lamp_breath_alpha"
-    )
-
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(totalHeightDp)
+            .graphicsLayer { }
             .testTag("carriage_slider_assembly")
     ) {
-        Canvas(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(totalHeightDp)
-                .testTag("carriage_slider_track")
-        ) {
-            val lampIntensity = lampProgressProvider().coerceIn(0f, 1f)
-            val holdAmount = holdVisualState.value.coerceIn(0f, 1f)
-            val lampBreath = lampBreathState.value
-            val rawStrike = hammerStrikeProgress.value.coerceIn(0f, 1f)
-            // Hermite smoothstep shaping for silky-smooth turnaround at both rest and peak
-            val strikeProgress = rawStrike * rawStrike * (3f - 2f * rawStrike)
+                .drawWithCache {
+                    val pillWidth = 88.dp.toPx()
+                    val pillHeight = 32.dp.toPx()
+                    val pillRadius = pillHeight / 2f
 
-            // Refined 88.dp shuttle width so left indicator dots, center light slit, and right grip ribs have clean separation
-            val pillWidth = 88.dp.toPx()
-            val pillHeight = 32.dp.toPx()
-            val pillRadius = pillHeight / 2f
+                    val railLeft = 4.dp.toPx()
+                    val railRight = size.width - 4.dp.toPx()
+                    val paperSideMarginPx = 14.dp.toPx()
+                    val minCenterX = paperSideMarginPx + pillWidth / 2f + 2.dp.toPx()
+                    val maxCenterX = (size.width - paperSideMarginPx - pillWidth / 2f - 2.dp.toPx())
+                        .coerceAtLeast(minCenterX + 1f)
 
-            val railLeft = 4.dp.toPx()
-            val railRight = size.width - 4.dp.toPx()
-            val paperSideMarginPx = 14.dp.toPx()
-            val minCenterX = paperSideMarginPx + pillWidth / 2f + 2.dp.toPx()
-            val maxCenterX = (size.width - paperSideMarginPx - pillWidth / 2f - 2.dp.toPx())
-                .coerceAtLeast(minCenterX + 1f)
+                    val railCenterY = canvasTopHeadroomPx + pillHeight / 2f
+                    val rodHeight = 10.5.dp.toPx()
+                    val rodTopY = railCenterY - rodHeight / 2f
+                    val rodBottomY = rodTopY + rodHeight
+                    val rodShadowHeight = 13.dp.toPx()
+                    val paperShadowLeft = paperSideMarginPx
+                    val paperShadowWidth = (size.width - paperSideMarginPx * 2f).coerceAtLeast(1f)
 
-            val resolvedX = sliderXProvider().coerceIn(minCenterX, maxCenterX)
-            val pillLeftX = resolvedX - pillWidth / 2f
-            val pillRightX = resolvedX + pillWidth / 2f
+                    val grooveOffset = 18.5.dp.toPx()
+                    val mountW = 12.5.dp.toPx()
+                    val mountH = 23.dp.toPx()
+                    val mountTopY = railCenterY - mountH / 2f
+                    val bumperW = 3.2.dp.toPx()
+                    val bumperH = 15.dp.toPx()
+                    val bumperTopY = railCenterY - bumperH / 2f
+                    val screwRadius = 1.7.dp.toPx()
 
-            // Keep the capsule Y rock-solid during typing so the T-hammer glides cleanly without capsule shake
-            val pillTopY = canvasTopHeadroomPx + (holdAmount * 1.0.dp.toPx())
-            val railCenterY = canvasTopHeadroomPx + pillHeight / 2f
-            val rodHeight = 10.5.dp.toPx()
-            val rodTopY = railCenterY - rodHeight / 2f
-            val rodBottomY = rodTopY + rodHeight
-
-            // =========================================================================
-            // 1. MERGED SINGLE FINE FLOATING DROP SHADOW UNDER THE ROD AND SLIDER
-            // =========================================================================
-            val paperShadowLeft = paperSideMarginPx
-            val paperShadowWidth = (size.width - paperSideMarginPx * 2f).coerceAtLeast(1f)
-            val shadowStrength = 1f + 0.16f * lampIntensity
-
-            // 1a. Unified single smooth vertical shadow gradient under the cylindrical rod
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.00f to Color.Black.copy(alpha = 0.22f * shadowStrength),
-                    0.35f to Color.Black.copy(alpha = 0.16f * shadowStrength),
-                    0.72f to Color.Black.copy(alpha = 0.05f * shadowStrength),
-                    1.00f to Color.Transparent,
-                    startY = rodBottomY,
-                    endY = rodBottomY + 13.dp.toPx()
-                ),
-                topLeft = Offset(paperShadowLeft, rodBottomY),
-                size = Size(paperShadowWidth, 13.dp.toPx())
-            )
-
-            // 1b. Single merged Gaussian-blurred fine shadow directly beneath the slider capsule
-            val capsuleShadowDropY = (5.5f - 1.2f * holdAmount).dp.toPx()
-            val capsuleShadowAlpha = ((0.30f - 0.04f * holdAmount) * shadowStrength).coerceIn(0f, 0.55f)
-            drawIntoCanvas { canvas ->
-                mergedCapsuleShadowPaint.alpha = (255f * capsuleShadowAlpha).roundToInt().coerceIn(0, 255)
-                shadowRectF.set(
-                    pillLeftX + 1.5.dp.toPx(),
-                    pillTopY + capsuleShadowDropY,
-                    pillRightX - 1.5.dp.toPx(),
-                    pillTopY + pillHeight + capsuleShadowDropY - 1.dp.toPx()
-                )
-                canvas.nativeCanvas.drawRoundRect(
-                    shadowRectF,
-                    pillRadius,
-                    pillRadius,
-                    mergedCapsuleShadowPaint
-                )
-            }
-
-            // =========================================================================
-            // 2. HORIZONTAL DARK METALLIC CYLINDRICAL SLIDER ROD
-            // =========================================================================
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0.00f to Color(0xFF0A0D11),
-                    0.20f to Color(0xFF1A222D),
-                    0.44f to Color(0xFF5D6D82),
-                    0.54f to Color(0xFF424F61),
-                    0.78f to Color(0xFF131820),
-                    1.00f to Color(0xFF06080B),
-                    startY = rodTopY,
-                    endY = rodBottomY
-                ),
-                topLeft = Offset(railLeft, rodTopY),
-                size = Size(railRight - railLeft, rodHeight)
-            )
-
-            val grooveOffset = 18.5.dp.toPx()
-            listOf(railLeft + grooveOffset, railRight - grooveOffset).forEach { gx ->
-                drawLine(
-                    color = Color.Black.copy(alpha = 0.65f),
-                    start = Offset(gx, rodTopY + 0.5.dp.toPx()),
-                    end = Offset(gx, rodBottomY - 0.5.dp.toPx()),
-                    strokeWidth = 1.1.dp.toPx()
-                )
-                drawLine(
-                    color = Color.White.copy(alpha = 0.22f),
-                    start = Offset(gx + 1.1.dp.toPx(), rodTopY + 1.dp.toPx()),
-                    end = Offset(gx + 1.1.dp.toPx(), rodBottomY - 1.dp.toPx()),
-                    strokeWidth = 0.7.dp.toPx()
-                )
-            }
-
-            // =========================================================================
-            // 3. PRECISION-MACHINED RAIL END-MOUNT BRACKETS & BUMPERS AT BOTH ENDS
-            // =========================================================================
-            val mountW = 12.5.dp.toPx()
-            val mountH = 23.dp.toPx()
-            val mountTopY = railCenterY - mountH / 2f
-            val bumperW = 3.2.dp.toPx()
-            val bumperH = 15.dp.toPx()
-            val bumperTopY = railCenterY - bumperH / 2f
-
-            fun drawRailEndMount(isLeft: Boolean) {
-                val blockLeft = if (isLeft) railLeft else (railRight - mountW)
-                val bumperLeft = if (isLeft) (blockLeft + mountW - 0.5.dp.toPx()) else (blockLeft - bumperW + 0.5.dp.toPx())
-
-                drawRoundRect(
-                    brush = Brush.verticalGradient(
+                    // Pre-cached static gradients (zero per-frame Brush allocations during rapid sweeps!)
+                    val rodGradient = Brush.verticalGradient(
+                        0.00f to Color(0xFF0A0D11),
+                        0.20f to Color(0xFF1A222D),
+                        0.44f to Color(0xFF5D6D82),
+                        0.54f to Color(0xFF424F61),
+                        0.78f to Color(0xFF131820),
+                        1.00f to Color(0xFF06080B),
+                        startY = rodTopY,
+                        endY = rodBottomY
+                    )
+                    val bumperGradient = Brush.verticalGradient(
                         0.00f to Color(0xFF2B2F36),
                         0.45f to Color(0xFF474E59),
                         1.00f to Color(0xFF101216),
                         startY = bumperTopY,
                         endY = bumperTopY + bumperH
-                    ),
-                    topLeft = Offset(bumperLeft, bumperTopY),
-                    size = Size(bumperW, bumperH),
-                    cornerRadius = CornerRadius(1.2.dp.toPx(), 1.2.dp.toPx())
-                )
-
-                drawRoundRect(
-                    brush = Brush.verticalGradient(
+                    )
+                    val mountGradient = Brush.verticalGradient(
                         0.00f to Color(0xFF2C313A),
                         0.28f to Color(0xFF1B1F26),
                         0.76f to Color(0xFF12151A),
                         1.00f to Color(0xFF090B0E),
                         startY = mountTopY,
                         endY = mountTopY + mountH
-                    ),
-                    topLeft = Offset(blockLeft, mountTopY),
-                    size = Size(mountW, mountH),
-                    cornerRadius = CornerRadius(2.8.dp.toPx(), 2.8.dp.toPx())
-                )
+                    )
+                    val rodShadowDaylightBrush = Brush.verticalGradient(
+                        0.00f to Color.Black.copy(alpha = 0.22f),
+                        0.35f to Color.Black.copy(alpha = 0.16f),
+                        0.72f to Color.Black.copy(alpha = 0.05f),
+                        1.00f to Color.Transparent,
+                        startY = rodBottomY,
+                        endY = rodBottomY + rodShadowHeight
+                    )
+                    val rodShadowLampBrush = Brush.verticalGradient(
+                        0.00f to Color.Black.copy(alpha = 0.255f),
+                        0.35f to Color.Black.copy(alpha = 0.185f),
+                        0.72f to Color.Black.copy(alpha = 0.058f),
+                        1.00f to Color.Transparent,
+                        startY = rodBottomY,
+                        endY = rodBottomY + rodShadowHeight
+                    )
 
-                drawRoundRect(
-                    color = Color.White.copy(alpha = 0.14f),
-                    topLeft = Offset(blockLeft + 0.6.dp.toPx(), mountTopY + 0.6.dp.toPx()),
-                    size = Size(mountW - 1.2.dp.toPx(), mountH - 1.2.dp.toPx()),
-                    cornerRadius = CornerRadius(2.4.dp.toPx(), 2.4.dp.toPx()),
-                    style = Stroke(width = 0.7.dp.toPx())
-                )
+                    onDrawBehind {
+                        val lampIntensity = lampProgressProvider().coerceIn(0f, 1f)
+                        val holdAmount = holdVisualState.value.coerceIn(0f, 1f)
+                        val lampBreath = 1f
+                        val strikeProgress = hammerStrikeProgress.value.coerceIn(0f, 1f)
 
-                val screwX = blockLeft + mountW * 0.50f
-                val screwRadius = 1.7.dp.toPx()
-                listOf(mountTopY + 4.dp.toPx(), mountTopY + mountH - 4.dp.toPx()).forEach { sy ->
-                    drawCircle(
-                        color = Color(0xFF0A0C0F),
-                        radius = screwRadius + 0.6.dp.toPx(),
-                        center = Offset(screwX, sy)
-                    )
-                    drawCircle(
-                        color = Color(0xFF5A6370),
-                        radius = screwRadius,
-                        center = Offset(screwX, sy)
-                    )
-                    drawLine(
-                        color = Color(0xFF15181E),
-                        start = Offset(screwX - screwRadius * 0.75f, sy),
-                        end = Offset(screwX + screwRadius * 0.75f, sy),
-                        strokeWidth = 0.7.dp.toPx()
-                    )
-                }
-            }
-            drawRailEndMount(isLeft = true)
-            drawRailEndMount(isLeft = false)
+                        val resolvedX = sliderXProvider().coerceIn(minCenterX, maxCenterX)
+                        val pillLeftX = resolvedX - pillWidth / 2f
+                        val pillRightX = resolvedX + pillWidth / 2f
+
+                        // Keep the capsule Y rock-solid during typing so the T-hammer glides cleanly without capsule shake
+                        val pillTopY = canvasTopHeadroomPx + (holdAmount * 1.0.dp.toPx())
+
+                        // =========================================================================
+                        // 1. GPU-ACCELERATED LAYERED FLOATING DROP SHADOW UNDER THE ROD AND SLIDER
+                        // =========================================================================
+                        val shadowStrength = 1f + 0.16f * lampIntensity
+
+                        // 1a. Unified single smooth vertical shadow gradient under the cylindrical rod
+                        drawRect(
+                            brush = if (lampIntensity > 0.5f) rodShadowLampBrush else rodShadowDaylightBrush,
+                            topLeft = Offset(paperShadowLeft, rodBottomY),
+                            size = Size(paperShadowWidth, rodShadowHeight)
+                        )
+
+                        // 1b. Hardware-accelerated layered soft drop shadow directly beneath the slider capsule
+                        val capsuleShadowDropY = (5.0f - 1.1f * holdAmount).dp.toPx()
+                        val baseShadowAlpha = ((0.24f - 0.03f * holdAmount) * shadowStrength).coerceIn(0f, 0.48f)
+                        drawRoundRect(
+                            color = Color.Black.copy(alpha = baseShadowAlpha * 0.32f),
+                            topLeft = Offset(pillLeftX - 3.dp.toPx(), pillTopY + capsuleShadowDropY - 1.5.dp.toPx()),
+                            size = Size(pillWidth + 6.dp.toPx(), pillHeight + 4.dp.toPx()),
+                            cornerRadius = CornerRadius(pillRadius + 3.dp.toPx(), pillRadius + 3.dp.toPx())
+                        )
+                        drawRoundRect(
+                            color = Color.Black.copy(alpha = baseShadowAlpha * 0.54f),
+                            topLeft = Offset(pillLeftX - 0.5.dp.toPx(), pillTopY + capsuleShadowDropY),
+                            size = Size(pillWidth + 1.dp.toPx(), pillHeight + 1.dp.toPx()),
+                            cornerRadius = CornerRadius(pillRadius + 1.dp.toPx(), pillRadius + 1.dp.toPx())
+                        )
+                        drawRoundRect(
+                            color = Color.Black.copy(alpha = baseShadowAlpha * 0.72f),
+                            topLeft = Offset(pillLeftX + 2.dp.toPx(), pillTopY + capsuleShadowDropY + 1.dp.toPx()),
+                            size = Size(pillWidth - 4.dp.toPx(), pillHeight - 2.dp.toPx()),
+                            cornerRadius = CornerRadius(pillRadius, pillRadius)
+                        )
+
+                        // =========================================================================
+                        // 2. HORIZONTAL DARK METALLIC CYLINDRICAL SLIDER ROD
+                        // =========================================================================
+                        drawRect(
+                            brush = rodGradient,
+                            topLeft = Offset(railLeft, rodTopY),
+                            size = Size(railRight - railLeft, rodHeight)
+                        )
+
+                        val leftGrooveX = railLeft + grooveOffset
+                        val rightGrooveX = railRight - grooveOffset
+                        drawLine(
+                            color = Color.Black.copy(alpha = 0.65f),
+                            start = Offset(leftGrooveX, rodTopY + 0.5.dp.toPx()),
+                            end = Offset(leftGrooveX, rodBottomY - 0.5.dp.toPx()),
+                            strokeWidth = 1.1.dp.toPx()
+                        )
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.22f),
+                            start = Offset(leftGrooveX + 1.1.dp.toPx(), rodTopY + 1.dp.toPx()),
+                            end = Offset(leftGrooveX + 1.1.dp.toPx(), rodBottomY - 1.dp.toPx()),
+                            strokeWidth = 0.7.dp.toPx()
+                        )
+                        drawLine(
+                            color = Color.Black.copy(alpha = 0.65f),
+                            start = Offset(rightGrooveX, rodTopY + 0.5.dp.toPx()),
+                            end = Offset(rightGrooveX, rodBottomY - 0.5.dp.toPx()),
+                            strokeWidth = 1.1.dp.toPx()
+                        )
+                        drawLine(
+                            color = Color.White.copy(alpha = 0.22f),
+                            start = Offset(rightGrooveX + 1.1.dp.toPx(), rodTopY + 1.dp.toPx()),
+                            end = Offset(rightGrooveX + 1.1.dp.toPx(), rodBottomY - 1.dp.toPx()),
+                            strokeWidth = 0.7.dp.toPx()
+                        )
+
+                        // =========================================================================
+                        // 3. PRECISION-MACHINED RAIL END-MOUNT BRACKETS & BUMPERS AT BOTH ENDS
+                        // =========================================================================
+                        fun drawRailEndMount(isLeft: Boolean) {
+                            val blockLeft = if (isLeft) railLeft else (railRight - mountW)
+                            val bumperLeft = if (isLeft) (blockLeft + mountW - 0.5.dp.toPx()) else (blockLeft - bumperW + 0.5.dp.toPx())
+
+                            drawRoundRect(
+                                brush = bumperGradient,
+                                topLeft = Offset(bumperLeft, bumperTopY),
+                                size = Size(bumperW, bumperH),
+                                cornerRadius = CornerRadius(1.2.dp.toPx(), 1.2.dp.toPx())
+                            )
+
+                            drawRoundRect(
+                                brush = mountGradient,
+                                topLeft = Offset(blockLeft, mountTopY),
+                                size = Size(mountW, mountH),
+                                cornerRadius = CornerRadius(2.8.dp.toPx(), 2.8.dp.toPx())
+                            )
+
+                            drawRoundRect(
+                                color = Color.White.copy(alpha = 0.14f),
+                                topLeft = Offset(blockLeft + 0.6.dp.toPx(), mountTopY + 0.6.dp.toPx()),
+                                size = Size(mountW - 1.2.dp.toPx(), mountH - 1.2.dp.toPx()),
+                                cornerRadius = CornerRadius(2.4.dp.toPx(), 2.4.dp.toPx()),
+                                style = Stroke(width = 0.7.dp.toPx())
+                            )
+
+                            val screwX = blockLeft + mountW * 0.50f
+                            val topScrewY = mountTopY + 4.dp.toPx()
+                            val bottomScrewY = mountTopY + mountH - 4.dp.toPx()
+                            drawCircle(color = Color(0xFF0A0C0F), radius = screwRadius + 0.6.dp.toPx(), center = Offset(screwX, topScrewY))
+                            drawCircle(color = Color(0xFF5A6370), radius = screwRadius, center = Offset(screwX, topScrewY))
+                            drawLine(
+                                color = Color(0xFF15181E),
+                                start = Offset(screwX - screwRadius * 0.75f, topScrewY),
+                                end = Offset(screwX + screwRadius * 0.75f, topScrewY),
+                                strokeWidth = 0.7.dp.toPx()
+                            )
+                            drawCircle(color = Color(0xFF0A0C0F), radius = screwRadius + 0.6.dp.toPx(), center = Offset(screwX, bottomScrewY))
+                            drawCircle(color = Color(0xFF5A6370), radius = screwRadius, center = Offset(screwX, bottomScrewY))
+                            drawLine(
+                                color = Color(0xFF15181E),
+                                start = Offset(screwX - screwRadius * 0.75f, bottomScrewY),
+                                end = Offset(screwX + screwRadius * 0.75f, bottomScrewY),
+                                strokeWidth = 0.7.dp.toPx()
+                            )
+                        }
+                        drawRailEndMount(isLeft = true)
+                        drawRailEndMount(isLeft = false)
 
             // =========================================================================
-            // 4. SOFT RADIAL APERTURE BLOOM AT THE SLIDER'S TOP SLIT
+            // 4. SOFT HORIZONTAL APERTURE SPREAD AT THE SLIDER'S TOP SLIT
             // =========================================================================
             if (lampIntensity > 0.01f) {
-                val apertureCenter = Offset(resolvedX, pillTopY + 2.dp.toPx())
-                val apertureRadius = 14.dp.toPx() + (1f - holdAmount) * 5.dp.toPx()
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        0.00f to Color(0xFFF6E5CA).copy(alpha = 0.28f * lampIntensity * lampBreath),
-                        0.50f to Color(0xFFF6E5CA).copy(alpha = 0.14f * lampIntensity * lampBreath),
-                        1.00f to Color.Transparent,
-                        center = apertureCenter,
-                        radius = apertureRadius
-                    ),
-                    radius = apertureRadius,
-                    center = apertureCenter
-                )
+                val apertureCenter = Offset(resolvedX, pillTopY + 1.5.dp.toPx())
+                val apertureRadiusY = 16.dp.toPx() + (1f - holdAmount) * 6.dp.toPx()
+                val apertureAlpha = 0.24f * lampIntensity * lampBreath
+                scale(scaleX = 1.65f, scaleY = 1.0f, pivot = apertureCenter) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.00f to Color(0xFFF6E5CA).copy(alpha = apertureAlpha),
+                            0.28f to Color(0xFFF6E5CA).copy(alpha = apertureAlpha * 0.68f),
+                            0.56f to Color(0xFFF6E5CA).copy(alpha = apertureAlpha * 0.28f),
+                            0.80f to Color(0xFFF6E5CA).copy(alpha = apertureAlpha * 0.08f),
+                            1.00f to Color.Transparent,
+                            center = apertureCenter,
+                            radius = apertureRadiusY
+                        ),
+                        radius = apertureRadiusY,
+                        center = apertureCenter
+                    )
+                }
             }
 
             // =========================================================================
@@ -356,19 +350,60 @@ fun CarriageSliderWithLamp(
             val tStemTopY = tCrossbarTopY + tCrossbarHeight - 0.5.dp.toPx()
             val tStemBottomY = pillTopY + 1.5.dp.toPx()
 
-            if (strikeProgress > 0.35f) {
-                val impactFraction = ((strikeProgress - 0.35f) / 0.70f).coerceIn(0f, 1f)
-                val impactRadius = (7.dp.toPx() + impactFraction * 6.dp.toPx())
-                val baseImpactColor = lerp(
-                    Color(0xFF282421).copy(alpha = 0.22f),
-                    Color(0xFFFFBD8C).copy(alpha = 0.44f),
+            // Smooth, feathered horizontal spread of light radiating gently from the T-hammer on strike (zero circular blob!)
+            if (strikeProgress > 0.10f) {
+                val t = ((strikeProgress - 0.10f) / 0.90f).coerceIn(0f, 1f)
+                val impactStrength = t * t * (3f - 2f * t) // Smoothstep easing
+                val spreadCenter = Offset(resolvedX, tCrossbarTopY - 1.5.dp.toPx())
+
+                val outerSpreadRadiusY = 16.dp.toPx() + impactStrength * 14.dp.toPx()
+                val outerColor = lerp(
+                    Color(0xFF282421),
+                    Color(0xFFFFC98F),
                     lampIntensity
                 )
-                drawCircle(
-                    color = baseImpactColor.copy(alpha = baseImpactColor.alpha * impactFraction),
-                    radius = impactRadius,
-                    center = Offset(resolvedX, tCrossbarTopY + 1.dp.toPx())
+                val outerPeakAlpha = lerp(0.11f, 0.30f, lampIntensity) * impactStrength
+
+                scale(scaleX = 1.85f, scaleY = 1.0f, pivot = spreadCenter) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.00f to outerColor.copy(alpha = outerPeakAlpha),
+                            0.22f to outerColor.copy(alpha = outerPeakAlpha * 0.72f),
+                            0.46f to outerColor.copy(alpha = outerPeakAlpha * 0.36f),
+                            0.68f to outerColor.copy(alpha = outerPeakAlpha * 0.13f),
+                            0.86f to outerColor.copy(alpha = outerPeakAlpha * 0.03f),
+                            1.00f to Color.Transparent,
+                            center = spreadCenter,
+                            radius = outerSpreadRadiusY
+                        ),
+                        radius = outerSpreadRadiusY,
+                        center = spreadCenter
+                    )
+                }
+
+                // Soft warm core wash right along the crossbar strike contact line
+                val innerSpreadRadiusY = 8.dp.toPx() + impactStrength * 7.dp.toPx()
+                val innerColor = lerp(
+                    Color(0xFF282421),
+                    Color(0xFFFFE7C2),
+                    lampIntensity
                 )
+                val innerPeakAlpha = lerp(0.07f, 0.24f, lampIntensity) * impactStrength
+
+                scale(scaleX = 1.55f, scaleY = 0.88f, pivot = spreadCenter) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.00f to innerColor.copy(alpha = innerPeakAlpha),
+                            0.36f to innerColor.copy(alpha = innerPeakAlpha * 0.48f),
+                            0.72f to innerColor.copy(alpha = innerPeakAlpha * 0.12f),
+                            1.00f to Color.Transparent,
+                            center = spreadCenter,
+                            radius = innerSpreadRadiusY
+                        ),
+                        radius = innerSpreadRadiusY,
+                        center = spreadCenter
+                    )
+                }
             }
 
             drawRect(
@@ -575,6 +610,9 @@ fun CarriageSliderWithLamp(
                 radius = dotRadius * 0.92f,
                 center = Offset(thirdDotX, dotY)
             )
-        }
+                    }
+                }
+                .testTag("carriage_slider_track")
+        )
     }
 }

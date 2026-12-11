@@ -113,8 +113,8 @@ object PagePhotoShareHelper {
     ): Bitmap {
         val widthPx = 1080
 
-        // Extract the 500-character page corresponding to the active cursor position
-        val charsPerPage = 500
+        // Extract the 300-character page corresponding to the active cursor position
+        val charsPerPage = 300
         val safeCursor = cursorPosition.coerceIn(0, fullText.length)
         val currentPageIndex = if (fullText.isEmpty()) {
             0

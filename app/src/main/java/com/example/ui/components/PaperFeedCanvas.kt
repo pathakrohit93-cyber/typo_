@@ -14,6 +14,7 @@ import android.graphics.Shader
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -27,6 +28,8 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -68,6 +71,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -79,6 +83,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
@@ -96,6 +101,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
@@ -195,6 +201,17 @@ private data class TypewriterLineBreakdown(
     val lineEndOffsets: List<Int>
 )
 
+private class ActivePaperLayoutRef {
+    var breakdown: TypewriterLineBreakdown = TypewriterLineBreakdown(
+        visualLines = listOf(""),
+        linePageIndices = listOf(0),
+        lineStartOffsets = listOf(0),
+        lineEndOffsets = listOf(0)
+    )
+    var currentVisualLine: Int = 0
+    var cursorXInTextPx: Float = 0f
+}
+
 /**
  * Pixel-accurate typewriter line wrapper using the actual proportional [UnderwoodTypewriterFontFamily] metrics:
  * - Wraps words at word boundaries when reaching the standard page width [printableLineWidthPx].
@@ -228,8 +245,8 @@ private fun computeTypewriterLineBreakdown(
 
     while (pos < rawText.length) {
         val segStart = pos
-        val pageIdx = segStart / 500
-        val nextPageBoundary = minOf(rawText.length, (pageIdx + 1) * 500)
+        val pageIdx = segStart / 300
+        val nextPageBoundary = minOf(rawText.length, (pageIdx + 1) * 300)
 
         if (rawText[segStart] == '\n') {
             extracted.add("")
@@ -269,7 +286,7 @@ private fun computeTypewriterLineBreakdown(
             } else {
                 pos = segmentLimit
                 lastEndedWithExplicitNewline = false
-                lastHitPageBoundary = (segmentLimit == (pageIdx + 1) * 500)
+                lastHitPageBoundary = (segmentLimit == (pageIdx + 1) * 300)
             }
         } else {
             var low = segStart + 1
@@ -317,13 +334,13 @@ private fun computeTypewriterLineBreakdown(
             endOffsets.add(lineBreakEnd)
             pos = lineBreakEnd
             lastEndedWithExplicitNewline = false
-            lastHitPageBoundary = (lineBreakEnd == (pageIdx + 1) * 500)
+            lastHitPageBoundary = (lineBreakEnd == (pageIdx + 1) * 300)
         }
     }
 
     if (lastEndedWithExplicitNewline || lastHitPageBoundary) {
         extracted.add("")
-        pageIndices.add(rawText.length / 500)
+        pageIndices.add(rawText.length / 300)
         startOffsets.add(rawText.length)
         endOffsets.add(rawText.length)
     }
@@ -402,13 +419,7 @@ fun PaperFeedCanvas(
 
     val eInkGrainBitmap = remember { createEInkGrainBitmap(160) }
 
-    var cursorXInTextPx by remember { mutableFloatStateOf(0f) }
-    var currentVisualLine by remember { mutableIntStateOf(activeLineIndex) }
-    var visualLines by remember { mutableStateOf(listOf("")) }
-    var linePageIndices by remember { mutableStateOf(listOf(0)) }
-    var lineStartOffsets by remember { mutableStateOf(listOf(0)) }
-    var lineEndOffsets by remember { mutableStateOf(listOf(0)) }
-    var lineLayoutIndices by remember { mutableStateOf(listOf(0)) }
+    val layoutRef = remember { ActivePaperLayoutRef() }
     var lastTextLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
     var manualScrollDeltaPx by remember { mutableFloatStateOf(0f) }
     var showBlinkerOptionsMenu by remember { mutableStateOf(false) }
@@ -417,12 +428,16 @@ fun PaperFeedCanvas(
     val latestTextFieldValue by rememberUpdatedState(textFieldValue)
     val latestOnTextChanged by rememberUpdatedState(onTextChanged)
 
-    fun lineVerticalOffsetPx(lineIdx: Int): Float {
-        val pageIdx = linePageIndices.getOrElse(lineIdx) { 0 }
+    fun lineVerticalOffsetPx(
+        lineIdx: Int,
+        pageIndices: List<Int> = layoutRef.breakdown.linePageIndices
+    ): Float {
+        val pageIdx = pageIndices.getOrElse(lineIdx) { 0 }
         return (lineIdx * exactLineHeightPx) + (pageIdx * interPageTotalAdvancePx)
     }
 
-    val textMeasurer = rememberTextMeasurer()
+    val textMeasurer = rememberTextMeasurer(cacheSize = 256)
+    val prefixWidthCache = remember(density) { HashMap<String, Float>(512) }
     val typewriterLineTextStyle = remember {
         TextStyle(
             fontFamily = UnderwoodTypewriterFontFamily,
@@ -435,20 +450,26 @@ fun PaperFeedCanvas(
 
     fun measurePrefixWidthPx(subText: String): Float {
         if (subText.isEmpty()) return 0f
+        prefixWidthCache[subText]?.let { return it }
         val measured = textMeasurer.measure(
             text = subText + "I",
             style = typewriterLineTextStyle,
             softWrap = false,
             maxLines = 1
         )
-        return measured.getBoundingBox(subText.length).left.coerceAtLeast(0f)
+        val width = measured.getBoundingBox(subText.length).left.coerceAtLeast(0f)
+        if (prefixWidthCache.size > 2048) {
+            prefixWidthCache.clear()
+        }
+        prefixWidthCache[subText] = width
+        return width
     }
 
     fun resolveXInVisualLinePx(
         visualLineIdx: Int,
         rawCharOffset: Int,
-        starts: List<Int> = lineStartOffsets,
-        linesList: List<String> = visualLines,
+        starts: List<Int> = layoutRef.breakdown.lineStartOffsets,
+        linesList: List<String> = layoutRef.breakdown.visualLines,
         totalTextLen: Int = latestTextFieldValue.text.length
     ): Float {
         if (totalTextLen <= 0 || visualLineIdx !in starts.indices) return 0f
@@ -462,22 +483,15 @@ fun PaperFeedCanvas(
         return measurePrefixWidthPx(lineStr.substring(0, localOffset))
     }
 
-    fun syncCursorFromLayout(
+    fun resolveCursorLineAndX(
         rawCursorOffset: Int,
-        starts: List<Int> = lineStartOffsets,
-        ends: List<Int> = lineEndOffsets,
-        linesList: List<String> = visualLines,
-        totalTextLen: Int = latestTextFieldValue.text.length,
-        updateActiveVisualLine: Boolean = true
-    ) {
+        starts: List<Int>,
+        ends: List<Int>,
+        linesList: List<String>,
+        totalTextLen: Int
+    ): Pair<Int, Float> {
         val safeOffset = rawCursorOffset.coerceIn(0, totalTextLen)
-        if (starts.isEmpty()) {
-            cursorXInTextPx = 0f
-            if (updateActiveVisualLine) {
-                currentVisualLine = 0
-            }
-            return
-        }
+        if (starts.isEmpty()) return 0 to 0f
 
         var matchedVisualLine = starts.lastIndex
         for (idx in starts.indices) {
@@ -498,16 +512,14 @@ fun PaperFeedCanvas(
             }
         }
 
-        if (updateActiveVisualLine) {
-            currentVisualLine = matchedVisualLine
-        }
-        cursorXInTextPx = resolveXInVisualLinePx(
+        val xPx = resolveXInVisualLinePx(
             visualLineIdx = matchedVisualLine,
             rawCharOffset = safeOffset,
             starts = starts,
             linesList = linesList,
             totalTextLen = totalTextLen
         )
+        return matchedVisualLine to xPx
     }
 
     // 2D slider movement state:
@@ -518,6 +530,19 @@ fun PaperFeedCanvas(
     var isSliderDisplaced by remember { mutableStateOf(false) }
     var displacedSliderX by remember { mutableFloatStateOf(0f) }
     var displacedSliderRailY by remember { mutableFloatStateOf(0f) }
+
+    // Hoisted '<' floating controls capsule bar state: slides back closed automatically only when typing from the keyboard
+    var isCapsuleOpen by remember { mutableStateOf(false) }
+    var lastObservedTextForCapsule by remember { mutableStateOf(textFieldValue.text) }
+
+    LaunchedEffect(textFieldValue.text) {
+        if (textFieldValue.text != lastObservedTextForCapsule) {
+            lastObservedTextForCapsule = textFieldValue.text
+            if (isCapsuleOpen) {
+                isCapsuleOpen = false
+            }
+        }
+    }
 
     // If the user starts typing while the slider was parked at the bottom, smoothly glide it back to typing position
     LaunchedEffect(textFieldValue.text, keyStrikeSeq) {
@@ -536,34 +561,16 @@ fun PaperFeedCanvas(
         }
     }
 
-    // DEFERRED ANIMATED STATES (Read strictly in Layout/Draw phases — ZERO recompositions during motion!)
-    val targetRollOffsetPx = (lineVerticalOffsetPx(currentVisualLine) + manualScrollDeltaPx)
-        .coerceAtLeast(0f)
-    val animatedRollOffsetState = animateFloatAsState(
-        targetValue = targetRollOffsetPx,
-        animationSpec = spring(
-            dampingRatio = 0.96f,
-            stiffness = 120f
-        ),
-        label = "uniform_paper_and_text_roll"
-    )
-
     val lampProgressState = animateFloatAsState(
         targetValue = if (isDarkMode) 1f else 0f,
         animationSpec = tween(durationMillis = 720, easing = SilkyMotionEasing),
         label = "ultra_smooth_lamp_progress"
     )
 
+    // Subtle cotton-paper leading-edge sheen that gently accompanies a newly added 300-char page as it rolls in
+    val newPageArrivalSheenAnimatable = remember { Animatable(0f) }
+
     val infiniteTransition = rememberInfiniteTransition(label = "parabolic_slider_light")
-    val lampSpreadBreathState = infiniteTransition.animateFloat(
-        initialValue = 0.98f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "parabolic_breath"
-    )
     val pointerPulseAlphaState = infiniteTransition.animateFloat(
         initialValue = 0.30f,
         targetValue = 0.88f,
@@ -593,10 +600,12 @@ fun PaperFeedCanvas(
             .pointerInput(Unit) {
                 detectVerticalDragGestures { change, dragAmount ->
                     change.consume()
+                    val activeLine = layoutRef.currentVisualLine
+                    val lineCount = layoutRef.breakdown.visualLines.size
                     manualScrollDeltaPx = (manualScrollDeltaPx - dragAmount)
                         .coerceIn(
-                            -(currentVisualLine * exactLineHeightPx + newPageTopMarginPx),
-                            (visualLines.size * exactLineHeightPx + pageBottomMarginPx)
+                            -(activeLine * exactLineHeightPx + newPageTopMarginPx),
+                            (lineCount * exactLineHeightPx + pageBottomMarginPx)
                         )
                 }
             }
@@ -606,6 +615,7 @@ fun PaperFeedCanvas(
         val printableLineWidthPx = (screenWidthPx - 2f * horizontalPaperPadPx).coerceAtLeast(100f)
         val printableWidthKey = printableLineWidthPx.roundToInt()
 
+        // Pure synchronous layout breakdown & cursor resolution (ZERO state mutations during composition -> ZERO double recompositions!)
         val lineBreakdown = remember(textFieldValue.text, printableWidthKey, density) {
             computeTypewriterLineBreakdown(
                 rawText = textFieldValue.text,
@@ -613,25 +623,85 @@ fun PaperFeedCanvas(
                 measurePrefixWidthPx = ::measurePrefixWidthPx
             )
         }
-        if (visualLines != lineBreakdown.visualLines ||
-            lineStartOffsets != lineBreakdown.lineStartOffsets ||
-            lineEndOffsets != lineBreakdown.lineEndOffsets
-        ) {
-            visualLines = lineBreakdown.visualLines
-            linePageIndices = lineBreakdown.linePageIndices
-            lineStartOffsets = lineBreakdown.lineStartOffsets
-            lineEndOffsets = lineBreakdown.lineEndOffsets
-            lineLayoutIndices = List(lineBreakdown.visualLines.size) { it }
-        }
+        val visualLines = lineBreakdown.visualLines
+        val linePageIndices = lineBreakdown.linePageIndices
+        val lineStartOffsets = lineBreakdown.lineStartOffsets
+        val lineEndOffsets = lineBreakdown.lineEndOffsets
 
-        syncCursorFromLayout(
-            rawCursorOffset = textFieldValue.selection.end,
-            starts = lineBreakdown.lineStartOffsets,
-            ends = lineBreakdown.lineEndOffsets,
-            linesList = lineBreakdown.visualLines,
-            totalTextLen = textFieldValue.text.length,
-            updateActiveVisualLine = textFieldValue.selection.collapsed
-        )
+        val (matchedCursorLine, cursorXInTextPx) = remember(lineBreakdown, textFieldValue.selection.end) {
+            resolveCursorLineAndX(
+                rawCursorOffset = textFieldValue.selection.end,
+                starts = lineBreakdown.lineStartOffsets,
+                ends = lineBreakdown.lineEndOffsets,
+                linesList = lineBreakdown.visualLines,
+                totalTextLen = textFieldValue.text.length
+            )
+        }
+        val currentVisualLine = if (textFieldValue.selection.collapsed) {
+            matchedCursorLine
+        } else {
+            layoutRef.currentVisualLine.coerceIn(0, visualLines.lastIndex.coerceAtLeast(0))
+        }
+        layoutRef.breakdown = lineBreakdown
+        layoutRef.currentVisualLine = currentVisualLine
+        layoutRef.cursorXInTextPx = cursorXInTextPx
+
+        // Compute vertical paper roll target on Frame 0 using the fresh derived currentVisualLine & linePageIndices.
+        // Only rolls into a newly added page AFTER completing all 300 characters, using a visibly soothing,
+        // unhurried critically-damped glide while keeping normal line wraps crisp and continuous.
+        val currentPageIdx = linePageIndices.getOrElse(currentVisualLine) { 0 }
+        val targetRollOffsetPx = (lineVerticalOffsetPx(currentVisualLine, linePageIndices) + manualScrollDeltaPx)
+            .coerceAtLeast(0f)
+        val rollOffsetAnimatable = remember { Animatable(targetRollOffsetPx) }
+        var hasInitializedRoll by remember { mutableStateOf(false) }
+        var previousPageIdxForRoll by remember { mutableIntStateOf(currentPageIdx) }
+        var newPageArrivalSeq by remember { mutableIntStateOf(0) }
+
+        LaunchedEffect(targetRollOffsetPx) {
+            if (!hasInitializedRoll) {
+                hasInitializedRoll = true
+                previousPageIdxForRoll = currentPageIdx
+                rollOffsetAnimatable.snapTo(targetRollOffsetPx)
+                return@LaunchedEffect
+            }
+            val addedNewPageForward = currentPageIdx == previousPageIdxForRoll + 1 && manualScrollDeltaPx == 0f
+            previousPageIdxForRoll = currentPageIdx
+            if (addedNewPageForward) {
+                newPageArrivalSeq += 1
+                // Visibly soothing, unhurried new-page feed (~980ms critically-damped glide with zero bounce)
+                rollOffsetAnimatable.animateTo(
+                    targetValue = targetRollOffsetPx,
+                    animationSpec = spring(
+                        dampingRatio = 1.0f,
+                        stiffness = 34f,
+                        visibilityThreshold = 0.05f
+                    )
+                )
+            } else {
+                rollOffsetAnimatable.animateTo(
+                    targetValue = targetRollOffsetPx,
+                    animationSpec = spring(
+                        dampingRatio = 1.0f,
+                        stiffness = 135f,
+                        visibilityThreshold = 0.05f
+                    )
+                )
+            }
+        }
+        LaunchedEffect(newPageArrivalSeq) {
+            if (newPageArrivalSeq > 0) {
+                newPageArrivalSheenAnimatable.snapTo(0f)
+                newPageArrivalSheenAnimatable.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing)
+                )
+                newPageArrivalSheenAnimatable.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(durationMillis = 820, easing = SilkyMotionEasing)
+                )
+            }
+        }
+        val animatedRollOffsetState = rollOffsetAnimatable.asState()
 
         val flatTopPaperYDp = 0.dp
         val flatTopPaperY = 0f
@@ -680,15 +750,75 @@ fun PaperFeedCanvas(
             fixedSliderRailCenterY
         }
 
-        val animatedSliderXState = animateFloatAsState(
-            targetValue = targetSliderX,
-            animationSpec = when {
-                isSliderActivelyHeld -> spring(dampingRatio = 1.0f, stiffness = 3600f)
-                isSliderDisplaced -> tween(durationMillis = 1080, easing = UltraSmoothSlowSliderEasing)
-                else -> spring(dampingRatio = 1.0f, stiffness = 220f, visibilityThreshold = 0.02f)
-            },
-            label = "slider_2d_x"
-        )
+        // Velocity-preserving carriage slider X animation:
+        // - Active finger drag: instant 1:1 snapTo
+        // - Hold-press park glide: ultra-smooth 1080ms glide
+        // - New line / carriage return leftward sweep: silky critically-damped spring (stiffness 170f) synchronized
+        //   with vertical paper roll (135f), preserving continuous velocity even if typing resumes mid-return
+        // - Single-character forward typing: crisp critically-damped spring (stiffness 500f)
+        val sliderXAnimatable = remember { Animatable(targetSliderX) }
+        var hasInitializedSliderX by remember { mutableStateOf(false) }
+        var previousLineForSliderX by remember { mutableIntStateOf(currentVisualLine) }
+        var previousPageForSliderX by remember { mutableIntStateOf(currentPageIdx) }
+        LaunchedEffect(targetSliderX, isSliderActivelyHeld, isSliderDisplaced) {
+            if (!hasInitializedSliderX) {
+                hasInitializedSliderX = true
+                previousLineForSliderX = currentVisualLine
+                previousPageForSliderX = currentPageIdx
+                sliderXAnimatable.snapTo(targetSliderX)
+                return@LaunchedEffect
+            }
+            val lineChanged = currentVisualLine != previousLineForSliderX
+            val advancedToNewPage = currentPageIdx == previousPageForSliderX + 1
+            previousLineForSliderX = currentVisualLine
+            previousPageForSliderX = currentPageIdx
+            val deltaX = targetSliderX - sliderXAnimatable.value
+
+            when {
+                isSliderActivelyHeld -> {
+                    sliderXAnimatable.snapTo(targetSliderX)
+                }
+                isSliderDisplaced -> {
+                    sliderXAnimatable.animateTo(
+                        targetValue = targetSliderX,
+                        animationSpec = tween(durationMillis = 1080, easing = UltraSmoothSlowSliderEasing)
+                    )
+                }
+                advancedToNewPage -> {
+                    // Harmonize the carriage return glide with the soothing new-page feed
+                    sliderXAnimatable.animateTo(
+                        targetValue = targetSliderX,
+                        animationSpec = spring(
+                            dampingRatio = 1.0f,
+                            stiffness = 78f,
+                            visibilityThreshold = 0.05f
+                        )
+                    )
+                }
+                lineChanged || deltaX < -48f -> {
+                    sliderXAnimatable.animateTo(
+                        targetValue = targetSliderX,
+                        animationSpec = spring(
+                            dampingRatio = 1.0f,
+                            stiffness = 170f,
+                            visibilityThreshold = 0.05f
+                        )
+                    )
+                }
+                else -> {
+                    sliderXAnimatable.animateTo(
+                        targetValue = targetSliderX,
+                        animationSpec = spring(
+                            dampingRatio = 1.0f,
+                            stiffness = 500f,
+                            visibilityThreshold = 0.05f
+                        )
+                    )
+                }
+            }
+        }
+        val animatedSliderXState = sliderXAnimatable.asState()
+
         val animatedSliderRailYState = animateFloatAsState(
             targetValue = targetSliderRailY,
             animationSpec = if (isSliderActivelyHeld) {
@@ -709,13 +839,6 @@ fun PaperFeedCanvas(
                     val paperWidth = (paperRightX - paperLeftX).coerceAtLeast(1f)
 
                     val dynamicPaperPath = Path()
-                    val androidPaperShadowPath = AndroidPath()
-
-                    val emptySpaceShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                        style = Paint.Style.FILL
-                        color = Color(0xFF000000).toArgb()
-                        maskFilter = BlurMaskFilter(14.dp.toPx().coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
-                    }
 
                     // 1. Pre-cached E-Ink micro-capsule & paper fiber grain shader (moves 1:1 with paper feed)
                     val tileSizePx = eInkGrainBitmap.width.toFloat()
@@ -801,13 +924,8 @@ fun PaperFeedCanvas(
 
                     onDrawBehind {
                         val lampProgress = lampProgressState.value.coerceIn(0f, 1f)
-                        val lampBreath = lampSpreadBreathState.value
+                        val lampBreath = 1f
                         val paperFeedPx = animatedRollOffsetState.value
-
-                        val resolvedSliderX = animatedSliderXState.value.coerceIn(minCenterX, maxCenterX)
-                        val currentRailCenterY = animatedSliderRailYState.value.coerceIn(minSliderRailCenterY, maxSliderRailCenterY)
-                        val slitY = currentRailCenterY - (pillHeightPx / 2f)
-                        val normalizedSlider = ((resolvedSliderX - minCenterX) / (maxCenterX - minCenterX).coerceAtLeast(1f)).coerceIn(0f, 1f)
 
                         // Dynamic top edge of the physical paper sheet:
                         // When starting a new page (paperFeedPx == 0), gives ~3 lines (84dp) of paper space above the
@@ -830,21 +948,6 @@ fun PaperFeedCanvas(
                         dynamicPaperPath.lineTo(paperRightX, size.height)
                         dynamicPaperPath.close()
 
-                        androidPaperShadowPath.reset()
-                        androidPaperShadowPath.addRect(
-                            paperLeftX,
-                            topLipEdgeY,
-                            paperRightX,
-                            size.height,
-                            AndroidPath.Direction.CW
-                        )
-
-                        // Soft drop shadow behind the physical paper sheet
-                        drawIntoCanvas { canvas ->
-                            emptySpaceShadowPaint.alpha = 180
-                            canvas.nativeCanvas.drawPath(androidPaperShadowPath, emptySpaceShadowPaint)
-                        }
-
                         // A. MATTE E-INK WHITE PAPER BASE (Starts at topLipEdgeY and moves upward as typing progresses)
                         val baseEInkColor = lerp(crispWhitePaperColor, Color(0xFF4C4E54), lampProgress)
 
@@ -856,6 +959,10 @@ fun PaperFeedCanvas(
                         clipPath(dynamicPaperPath) {
                             // B. RESTORED LAYERED BULB LIGHT & BLOOM EMERGING FROM THE SLIDER
                             if (lampProgress > 0.002f) {
+                                val resolvedSliderX = animatedSliderXState.value.coerceIn(minCenterX, maxCenterX)
+                                val currentRailCenterY = animatedSliderRailYState.value.coerceIn(minSliderRailCenterY, maxSliderRailCenterY)
+                                val slitY = currentRailCenterY - (pillHeightPx / 2f)
+                                val normalizedSlider = ((resolvedSliderX - minCenterX) / (maxCenterX - minCenterX).coerceAtLeast(1f)).coerceIn(0f, 1f)
                                 // Smooth ambient unlit-paper falloff across the visible page height
                                 drawRect(
                                     brush = Brush.verticalGradient(
@@ -1008,15 +1115,18 @@ fun PaperFeedCanvas(
                                 )
                             }
 
-                            // D. PHYSICAL SPACES IN BETWEEN THE 500-CHARACTER PAGES
-                            // Whenever a new page begins after 500 characters, preserve the ~3-line blank paper margin
-                            // above the new page's first typing line, and render the black inter-page gap directly above that margin.
-                            for (lineIdx in 1 until linePageIndices.size) {
-                                val currPage = linePageIndices[lineIdx]
-                                val prevPage = linePageIndices[lineIdx - 1]
+                            // D. PHYSICAL SPACES IN BETWEEN THE 300-CHARACTER PAGES
+                            // Appears strictly AFTER completing 300 characters, preserving the ~3-line blank paper margin
+                            // above the new page's first typing line while the new sheet rolls smoothly up into place.
+                            val drawPageIndices = layoutRef.breakdown.linePageIndices
+                            val latestPageIndex = drawPageIndices.lastOrNull() ?: 0
+                            val arrivalSheen = newPageArrivalSheenAnimatable.value
+                            for (lineIdx in 1 until drawPageIndices.size) {
+                                val currPage = drawPageIndices[lineIdx]
+                                val prevPage = drawPageIndices[lineIdx - 1]
                                 if (currPage > prevPage) {
                                     val newPageTopEdgeY = fixedActiveLineTopY +
-                                        lineVerticalOffsetPx(lineIdx) -
+                                        lineVerticalOffsetPx(lineIdx, drawPageIndices) -
                                         newPageTopMarginPx -
                                         paperFeedPx
                                     val gapTopY = newPageTopEdgeY - pageSpaceGapPx
@@ -1048,11 +1158,36 @@ fun PaperFeedCanvas(
                                             strokeWidth = 1.dp.toPx()
                                         )
                                         drawLine(
-                                            color = pageEdgeRimColor.copy(alpha = 0.78f),
+                                            color = pageEdgeRimColor.copy(
+                                                alpha = if (currPage == latestPageIndex) {
+                                                    lerp(0.78f, 0.96f, arrivalSheen)
+                                                } else {
+                                                    0.78f
+                                                }
+                                            ),
                                             start = Offset(paperLeftX, gapBottomY),
                                             end = Offset(paperRightX, gapBottomY),
                                             strokeWidth = 1.dp.toPx()
                                         )
+                                        // Soft, soothing paper sheen gliding across the top edge of the newly added page
+                                        if (currPage == latestPageIndex && arrivalSheen > 0.005f) {
+                                            val sheenHeightPx = 22.dp.toPx()
+                                            drawRect(
+                                                brush = Brush.verticalGradient(
+                                                    0.00f to Color.White.copy(
+                                                        alpha = lerp(0.36f, 0.16f, lampProgress) * arrivalSheen
+                                                    ),
+                                                    0.55f to Color.White.copy(
+                                                        alpha = lerp(0.12f, 0.05f, lampProgress) * arrivalSheen
+                                                    ),
+                                                    1.00f to Color.Transparent,
+                                                    startY = gapBottomY,
+                                                    endY = gapBottomY + sheenHeightPx
+                                                ),
+                                                topLeft = Offset(paperLeftX, gapBottomY),
+                                                size = Size(paperWidth, sheenHeightPx)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1109,120 +1244,154 @@ fun PaperFeedCanvas(
                 } else {
                     visualLines.forEachIndexed { lineIdx, lineText ->
                         if (abs(lineIdx - currentVisualLine) <= 36) {
-                            val currentPageIdx = linePageIndices.getOrElse(lineIdx) { 0 }
-                            val prevPageIdx = if (lineIdx > 0) linePageIndices.getOrElse(lineIdx - 1) { 0 } else 0
+                            key(lineIdx) {
+                                val currentPageIdx = linePageIndices.getOrElse(lineIdx) { 0 }
+                                val prevPageIdx = if (lineIdx > 0) linePageIndices.getOrElse(lineIdx - 1) { 0 } else 0
 
-                            // Render the space divider inside the black inter-page gap directly above the new page's top paper margin
-                            if (lineIdx > 0 && currentPageIdx > prevPageIdx) {
-                                PageSpaceSheetDivider(
-                                    pageNumber = currentPageIdx + 1,
-                                    isDarkMode = isDarkMode,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(pageSpaceGapDp)
-                                        .graphicsLayer {
-                                            translationY = activeLineTopInContainer +
-                                                lineVerticalOffsetPx(lineIdx) -
-                                                newPageTopMarginPx -
-                                                pageSpaceGapPx -
-                                                animatedRollOffsetState.value
-                                        }
-                                )
-                            }
-
-                            val segStart = lineStartOffsets.getOrElse(lineIdx) { 0 }
-                            val segEnd = lineEndOffsets.getOrElse(lineIdx) { segStart }
-
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(28.dp)
-                                    .graphicsLayer {
-                                        translationY = activeLineTopInContainer +
-                                            lineVerticalOffsetPx(lineIdx) -
-                                            animatedRollOffsetState.value
-                                    }
-                                    .drawWithContent {
-                                        val liveSelection = latestTextFieldValue.selection
-                                        val selMin = liveSelection.min
-                                        val selMax = liveSelection.max
-                                        val visibleLen = lineText.length
-                                        val effectiveEnd = maxOf(segEnd, segStart + visibleLen)
-                                        if (!liveSelection.collapsed && selMax > segStart && selMin < effectiveEnd) {
-                                            val textLen = latestTextFieldValue.text.length
-                                            val safeSegStart = segStart.coerceIn(0, textLen)
-                                            val clampedVisibleLen = visibleLen.coerceAtMost((textLen - safeSegStart).coerceAtLeast(0))
-                                            val localStart = (selMin - safeSegStart).coerceIn(0, clampedVisibleLen)
-                                            val localEnd = (selMax - safeSegStart).coerceIn(localStart, clampedVisibleLen)
-
-                                            val (selLeft, selRight) = if (clampedVisibleLen > 0 && localEnd > localStart) {
-                                                val leftEdge = measurePrefixWidthPx(lineText.substring(0, localStart))
-                                                val rightEdge = measurePrefixWidthPx(lineText.substring(0, localEnd))
-                                                    .coerceAtLeast(leftEdge + 6.dp.toPx())
-                                                leftEdge to rightEdge
-                                            } else {
-                                                0f to 8.dp.toPx()
+                                // Render the space divider inside the black inter-page gap directly above the new page's top paper margin
+                                if (lineIdx > 0 && currentPageIdx > prevPageIdx) {
+                                    PageSpaceSheetDivider(
+                                        pageNumber = currentPageIdx + 1,
+                                        isDarkMode = isDarkMode,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(pageSpaceGapDp)
+                                            .graphicsLayer {
+                                                translationY = activeLineTopInContainer +
+                                                    lineVerticalOffsetPx(lineIdx, linePageIndices) -
+                                                    newPageTopMarginPx -
+                                                    pageSpaceGapPx -
+                                                    animatedRollOffsetState.value
                                             }
+                                    )
+                                }
 
-                                            val highlightWidth = (selRight - selLeft)
-                                                .coerceIn(6.dp.toPx(), (size.width - selLeft).coerceAtLeast(6.dp.toPx()))
-                                            val highlightTopLeft = Offset(selLeft, 1.5.dp.toPx())
-                                            val highlightSize = Size(highlightWidth, size.height - 3.dp.toPx())
-                                            val highlightCorner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                                val segStart = lineStartOffsets.getOrElse(lineIdx) { 0 }
+                                val segEnd = lineEndOffsets.getOrElse(lineIdx) { segStart }
 
-                                            drawRoundRect(
-                                                color = if (isDarkMode) {
-                                                    AmberLampCore.copy(alpha = 0.36f)
-                                                } else {
-                                                    Color(0xFFE2B857).copy(alpha = 0.48f)
-                                                },
-                                                topLeft = highlightTopLeft,
-                                                size = highlightSize,
-                                                cornerRadius = highlightCorner
-                                            )
-                                            drawRoundRect(
-                                                color = if (isDarkMode) {
-                                                    AmberLampCore.copy(alpha = 0.68f)
-                                                } else {
-                                                    Color(0xFFB58624).copy(alpha = 0.62f)
-                                                },
-                                                topLeft = highlightTopLeft,
-                                                size = highlightSize,
-                                                cornerRadius = highlightCorner,
-                                                style = Stroke(width = 1.dp.toPx())
-                                            )
+                                // Fast-path single-color lines (skip AnnotatedString allocation completely!) & memoize mixed-color lines
+                                var uniformInk: RibbonInkColor? = null
+                                var hasMixedInk = false
+                                var lineColorHash = 17
+                                if (lineText.isNotEmpty()) {
+                                    val firstInk = charInkColors.getOrElse(segStart) { ribbonColor }
+                                    uniformInk = firstInk
+                                    for (cIdx in 0 until lineText.length) {
+                                        val ink = charInkColors.getOrElse(segStart + cIdx) { ribbonColor }
+                                        lineColorHash = 31 * lineColorHash + ink.ordinal
+                                        if (ink != firstInk) {
+                                            hasMixedInk = true
                                         }
-                                        drawContent()
-                                    },
-                                contentAlignment = Alignment.CenterStart
-                            ) {
-                                val coloredLineText = buildAnnotatedString {
-                                    var runStart = 0
-                                    while (runStart < lineText.length) {
-                                        val charInk = charInkColors.getOrElse(segStart + runStart) { ribbonColor }
-                                        var runEnd = runStart + 1
-                                        while (runEnd < lineText.length &&
-                                            charInkColors.getOrElse(segStart + runEnd) { ribbonColor } == charInk
-                                        ) {
-                                            runEnd++
-                                        }
-                                        withStyle(SpanStyle(color = resolveComposeInkColor(charInk))) {
-                                            append(lineText.substring(runStart, runEnd))
-                                        }
-                                        runStart = runEnd
                                     }
                                 }
-                                Text(
-                                    text = coloredLineText,
-                                    fontFamily = UnderwoodTypewriterFontFamily,
-                                    fontWeight = FontWeight.Normal,
-                                    fontSize = 19.sp,
-                                    lineHeight = 28.sp,
-                                    letterSpacing = 0.8.sp,
-                                    softWrap = false,
-                                    maxLines = 1,
-                                    color = resolvedInkColor
-                                )
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(28.dp)
+                                        .graphicsLayer {
+                                            translationY = activeLineTopInContainer +
+                                                lineVerticalOffsetPx(lineIdx, linePageIndices) -
+                                                animatedRollOffsetState.value
+                                        }
+                                        .drawWithContent {
+                                            val liveSelection = latestTextFieldValue.selection
+                                            val selMin = liveSelection.min
+                                            val selMax = liveSelection.max
+                                            val visibleLen = lineText.length
+                                            val effectiveEnd = maxOf(segEnd, segStart + visibleLen)
+                                            if (!liveSelection.collapsed && selMax > segStart && selMin < effectiveEnd) {
+                                                val textLen = latestTextFieldValue.text.length
+                                                val safeSegStart = segStart.coerceIn(0, textLen)
+                                                val clampedVisibleLen = visibleLen.coerceAtMost((textLen - safeSegStart).coerceAtLeast(0))
+                                                val localStart = (selMin - safeSegStart).coerceIn(0, clampedVisibleLen)
+                                                val localEnd = (selMax - safeSegStart).coerceIn(localStart, clampedVisibleLen)
+
+                                                val (selLeft, selRight) = if (clampedVisibleLen > 0 && localEnd > localStart) {
+                                                    val leftEdge = measurePrefixWidthPx(lineText.substring(0, localStart))
+                                                    val rightEdge = measurePrefixWidthPx(lineText.substring(0, localEnd))
+                                                        .coerceAtLeast(leftEdge + 6.dp.toPx())
+                                                    leftEdge to rightEdge
+                                                } else {
+                                                    0f to 8.dp.toPx()
+                                                }
+
+                                                val highlightWidth = (selRight - selLeft)
+                                                    .coerceIn(6.dp.toPx(), (size.width - selLeft).coerceAtLeast(6.dp.toPx()))
+                                                val highlightTopLeft = Offset(selLeft, 1.5.dp.toPx())
+                                                val highlightSize = Size(highlightWidth, size.height - 3.dp.toPx())
+                                                val highlightCorner = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+
+                                                drawRoundRect(
+                                                    color = if (isDarkMode) {
+                                                        AmberLampCore.copy(alpha = 0.36f)
+                                                    } else {
+                                                        Color(0xFFE2B857).copy(alpha = 0.48f)
+                                                    },
+                                                    topLeft = highlightTopLeft,
+                                                    size = highlightSize,
+                                                    cornerRadius = highlightCorner
+                                                )
+                                                drawRoundRect(
+                                                    color = if (isDarkMode) {
+                                                        AmberLampCore.copy(alpha = 0.68f)
+                                                    } else {
+                                                        Color(0xFFB58624).copy(alpha = 0.62f)
+                                                    },
+                                                    topLeft = highlightTopLeft,
+                                                    size = highlightSize,
+                                                    cornerRadius = highlightCorner,
+                                                    style = Stroke(width = 1.dp.toPx())
+                                                )
+                                            }
+                                            drawContent()
+                                        },
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (!hasMixedInk) {
+                                        Text(
+                                            text = lineText,
+                                            fontFamily = UnderwoodTypewriterFontFamily,
+                                            fontWeight = FontWeight.Normal,
+                                            fontSize = 19.sp,
+                                            lineHeight = 28.sp,
+                                            letterSpacing = 0.8.sp,
+                                            softWrap = false,
+                                            maxLines = 1,
+                                            color = resolveComposeInkColor(uniformInk ?: ribbonColor)
+                                        )
+                                    } else {
+                                        val coloredLineText = remember(lineText, segStart, lineColorHash, ribbonColor) {
+                                            buildAnnotatedString {
+                                                var runStart = 0
+                                                while (runStart < lineText.length) {
+                                                    val charInk = charInkColors.getOrElse(segStart + runStart) { ribbonColor }
+                                                    var runEnd = runStart + 1
+                                                    while (runEnd < lineText.length &&
+                                                        charInkColors.getOrElse(segStart + runEnd) { ribbonColor } == charInk
+                                                    ) {
+                                                        runEnd++
+                                                    }
+                                                    withStyle(SpanStyle(color = resolveComposeInkColor(charInk))) {
+                                                        append(lineText.substring(runStart, runEnd))
+                                                    }
+                                                    runStart = runEnd
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = coloredLineText,
+                                            fontFamily = UnderwoodTypewriterFontFamily,
+                                            fontWeight = FontWeight.Normal,
+                                            fontSize = 19.sp,
+                                            lineHeight = 28.sp,
+                                            letterSpacing = 0.8.sp,
+                                            softWrap = false,
+                                            maxLines = 1,
+                                            color = resolvedInkColor
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1246,9 +1415,9 @@ fun PaperFeedCanvas(
                             lastTextLayoutResult = layoutResult
                         },
                         keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.None,
-                            autoCorrectEnabled = false,
-                            keyboardType = KeyboardType.Password
+                            capitalization = KeyboardCapitalization.Sentences,
+                            autoCorrectEnabled = true,
+                            keyboardType = KeyboardType.Text
                         ),
                         textStyle = TextStyle(
                             fontFamily = UnderwoodTypewriterFontFamily,
@@ -1272,13 +1441,18 @@ fun PaperFeedCanvas(
             // 3. ZERO-RECOMPOSITION ACTIVE TYPING POINTER & DRAGGABLE TEXT SELECTION HANDLES
             fun resolveScreenAnchorForOffset(rawOffset: Int, isStartHandle: Boolean): Offset? {
                 val textLen = latestTextFieldValue.text.length
-                if (textLen <= 0 || lineStartOffsets.isEmpty()) return null
+                val liveBreakdown = layoutRef.breakdown
+                val liveStarts = liveBreakdown.lineStartOffsets
+                val liveEnds = liveBreakdown.lineEndOffsets
+                val liveVisualLines = liveBreakdown.visualLines
+                val livePageIndices = liveBreakdown.linePageIndices
+                if (textLen <= 0 || liveStarts.isEmpty()) return null
                 val safeOffset = rawOffset.coerceIn(0, textLen)
 
-                var matchedVisualLine = lineStartOffsets.lastIndex
-                for (idx in lineStartOffsets.indices) {
-                    val s = lineStartOffsets[idx]
-                    val e = lineEndOffsets.getOrElse(idx) { s }
+                var matchedVisualLine = liveStarts.lastIndex
+                for (idx in liveStarts.indices) {
+                    val s = liveStarts[idx]
+                    val e = liveEnds.getOrElse(idx) { s }
                     if (s == e && safeOffset == s) {
                         matchedVisualLine = idx
                         break
@@ -1287,7 +1461,7 @@ fun PaperFeedCanvas(
                         if (safeOffset in s until e) {
                             matchedVisualLine = idx
                             break
-                        } else if (safeOffset == e && (idx == lineStartOffsets.lastIndex || lineStartOffsets[idx + 1] > e)) {
+                        } else if (safeOffset == e && (idx == liveStarts.lastIndex || liveStarts[idx + 1] > e)) {
                             matchedVisualLine = idx
                             break
                         }
@@ -1305,15 +1479,15 @@ fun PaperFeedCanvas(
                 val xInLine = resolveXInVisualLinePx(
                     visualLineIdx = matchedVisualLine,
                     rawCharOffset = safeOffset,
-                    starts = lineStartOffsets,
-                    linesList = visualLines,
+                    starts = liveStarts,
+                    linesList = liveVisualLines,
                     totalTextLen = textLen
                 )
                 val xOnScreen = (horizontalPaperPadPx + xInLine)
                     .coerceIn(horizontalPaperPadPx, screenWidthPx - horizontalPaperPadPx)
                 val lineTopY = flatTopPaperY +
                     activeLineTopInContainer +
-                    lineVerticalOffsetPx(matchedVisualLine) -
+                    lineVerticalOffsetPx(matchedVisualLine, livePageIndices) -
                     animatedRollOffsetState.value
                 val lineBottomY = lineTopY + exactLineHeightPx
                 return Offset(xOnScreen, lineBottomY)
@@ -1438,16 +1612,19 @@ fun PaperFeedCanvas(
 
                         fun resolveVisualLineAtTouchY(touchY: Float): Pair<Int, Float> {
                             val currentRoll = animatedRollOffsetState.value
+                            val liveBreakdown = layoutRef.breakdown
+                            val liveVisualLines = liveBreakdown.visualLines
+                            val livePageIndices = liveBreakdown.linePageIndices
                             var bestVisualIdx = 0
                             var bestDistY = Float.MAX_VALUE
                             var lastLineBottomScreenY = flatTopPaperY
 
-                            for (vIdx in visualLines.indices) {
-                                val displayY = activeLineTopInContainer + lineVerticalOffsetPx(vIdx) - currentRoll
+                            for (vIdx in liveVisualLines.indices) {
+                                val displayY = activeLineTopInContainer + lineVerticalOffsetPx(vIdx, livePageIndices) - currentRoll
                                 val lineTopScreenY = flatTopPaperY + displayY
                                 val lineBottomScreenY = lineTopScreenY + exactLineHeightPx
                                 val lineCenterScreenY = lineTopScreenY + exactLineHeightPx * 0.5f
-                                if (vIdx == visualLines.lastIndex) {
+                                if (vIdx == liveVisualLines.lastIndex) {
                                     lastLineBottomScreenY = lineBottomScreenY
                                 }
                                 val distY = abs(touchY - lineCenterScreenY)
@@ -1461,15 +1638,18 @@ fun PaperFeedCanvas(
 
                         fun resolveCharOffsetAtTouch(touchPos: Offset, forWordProbe: Boolean = false): Int {
                             val currentText = latestTextFieldValue.text
-                            if (currentText.isEmpty() || visualLines.isEmpty()) return 0
+                            val liveBreakdown = layoutRef.breakdown
+                            val liveVisualLines = liveBreakdown.visualLines
+                            val liveStarts = liveBreakdown.lineStartOffsets
+                            if (currentText.isEmpty() || liveVisualLines.isEmpty()) return 0
 
                             val (bestVisualIdx, lastLineBottomScreenY) = resolveVisualLineAtTouchY(touchPos.y)
                             if (!forWordProbe && touchPos.y > lastLineBottomScreenY + exactLineHeightPx * 0.65f) {
                                 return currentText.length
                             }
 
-                            val segStart = lineStartOffsets.getOrElse(bestVisualIdx) { 0 }.coerceIn(0, currentText.length)
-                            val lineStr = visualLines.getOrElse(bestVisualIdx) { "" }
+                            val segStart = liveStarts.getOrElse(bestVisualIdx) { 0 }.coerceIn(0, currentText.length)
+                            val lineStr = liveVisualLines.getOrElse(bestVisualIdx) { "" }
                             val visibleLen = lineStr.length.coerceAtMost((currentText.length - segStart).coerceAtLeast(0))
                             if (visibleLen <= 0) return segStart
 
@@ -1555,13 +1735,6 @@ fun PaperFeedCanvas(
                                         val draggedOffset = resolveCharOffsetAtTouch(probePoint, forWordProbe = false)
                                         val newMin = minOf(fixedPartnerOffset, draggedOffset).coerceIn(0, currentText.length)
                                         val newMax = maxOf(fixedPartnerOffset, draggedOffset).coerceIn(newMin, currentText.length)
-                                        syncCursorFromLayout(
-                                            rawCursorOffset = draggedOffset,
-                                            starts = lineStartOffsets,
-                                            ends = lineEndOffsets,
-                                            totalTextLen = currentText.length,
-                                            updateActiveVisualLine = false
-                                        )
                                         latestOnTextChanged(
                                             latestTextFieldValue.copy(
                                                 text = currentText,
@@ -1655,16 +1828,9 @@ fun PaperFeedCanvas(
                                     // - If there is text on the page, select the touched word and show Cut | Copy | (Paste if copied/cut)
                                     // - If the page has no text in the sheet AND text was previously cut/copied, show Paste ONLY!
                                     val currentText = latestTextFieldValue.text
-                                    if (currentText.isNotBlank() && visualLines.isNotEmpty()) {
+                                    if (currentText.isNotBlank() && layoutRef.breakdown.visualLines.isNotEmpty()) {
                                         val probedCharOffset = resolveCharOffsetAtTouch(downPos, forWordProbe = true)
                                         val anchorWordRange = findWordRangeAtCursor(currentText, probedCharOffset)
-                                        syncCursorFromLayout(
-                                            rawCursorOffset = anchorWordRange.end,
-                                            starts = lineStartOffsets,
-                                            ends = lineEndOffsets,
-                                            totalTextLen = currentText.length,
-                                            updateActiveVisualLine = false
-                                        )
                                         latestOnTextChanged(
                                             latestTextFieldValue.copy(
                                                 text = currentText,
@@ -1702,13 +1868,6 @@ fun PaperFeedCanvas(
                                                     val dragOffset = resolveCharOffsetAtTouch(change.position, forWordProbe = false)
                                                     val rangeStart = minOf(anchorWordRange.min, dragOffset).coerceIn(0, liveText.length)
                                                     val rangeEnd = maxOf(anchorWordRange.max, dragOffset).coerceIn(rangeStart, liveText.length)
-                                                    syncCursorFromLayout(
-                                                        rawCursorOffset = dragOffset,
-                                                        starts = lineStartOffsets,
-                                                        ends = lineEndOffsets,
-                                                        totalTextLen = liveText.length,
-                                                        updateActiveVisualLine = false
-                                                    )
                                                     latestOnTextChanged(
                                                         latestTextFieldValue.copy(
                                                             text = liveText,
@@ -1740,15 +1899,8 @@ fun PaperFeedCanvas(
                                     // Quick tap on the paper -> move blinker, clear selection, close hold-press menu & return slider to typing line
                                     showBlinkerOptionsMenu = false
                                     val currentText = latestTextFieldValue.text
-                                    if (currentText.isNotEmpty() && visualLines.isNotEmpty()) {
+                                    if (currentText.isNotEmpty() && layoutRef.breakdown.visualLines.isNotEmpty()) {
                                         val targetCharOffset = resolveCharOffsetAtTouch(downPos, forWordProbe = false)
-                                        syncCursorFromLayout(
-                                            rawCursorOffset = targetCharOffset,
-                                            starts = lineStartOffsets,
-                                            ends = lineEndOffsets,
-                                            totalTextLen = currentText.length,
-                                            updateActiveVisualLine = true
-                                        )
                                         latestOnTextChanged(
                                             latestTextFieldValue.copy(
                                                 text = currentText,
@@ -1774,7 +1926,7 @@ fun PaperFeedCanvas(
                     }
             )
 
-            // 5. CARRIAGE SLIDER WITH FLOATING SHADOWS, MACHINED ENDS & 2D MOVEMENT
+            // 5. CARRIAGE SLIDER WITH FLOATING SHADOWS, MACHINED ENDS & 2D MOVEMENT (Sub-pixel GPU translation)
             CarriageSliderWithLamp(
                 sliderXProvider = { animatedSliderXState.value },
                 lampProgressProvider = { lampProgressState.value },
@@ -1784,9 +1936,8 @@ fun PaperFeedCanvas(
                 canvasTopHeadroomPx = sliderCanvasTopHeadroomPx,
                 keyStrikeSeq = keyStrikeSeq,
                 isWordStrike = isWordStrike,
-                modifier = Modifier.offset {
-                    val dynamicTopY = animatedSliderRailYState.value - (pillHeightPx / 2f) - sliderCanvasTopHeadroomPx
-                    IntOffset(x = 0, y = dynamicTopY.roundToInt())
+                modifier = Modifier.graphicsLayer {
+                    translationY = animatedSliderRailYState.value - (pillHeightPx / 2f) - sliderCanvasTopHeadroomPx
                 }
             )
 
@@ -1826,7 +1977,7 @@ fun PaperFeedCanvas(
             )
         }
 
-        // 6. FROSTED TOP-RIGHT WORD COUNTER (500 per page)
+        // 6. TOP-RIGHT WORD COUNTER WITH SOFT RADIAL DARK VIGNETTE GLOW
         val counterThresholdY = with(density) { 48.dp.toPx() }
         val isPaperBehindCounter = (fixedActiveLineTopY - newPageTopMarginPx - targetRollOffsetPx) <= counterThresholdY
 
@@ -1844,6 +1995,8 @@ fun PaperFeedCanvas(
         val maxCapsuleY = (screenHeightPx - with(density) { 64.dp.toPx() }).coerceAtLeast(minCapsuleY)
 
         PaperBottomFloatingHud(
+            isCapsuleOpen = isCapsuleOpen,
+            onToggleCapsule = { isCapsuleOpen = !isCapsuleOpen },
             ribbonColor = ribbonColor,
             isDarkMode = isDarkMode,
             isSoundEnabled = isSoundEnabled,
@@ -1874,14 +2027,22 @@ private fun PaperTransparentTopRightCounter(
     isPaperBehindCounter: Boolean,
     modifier: Modifier = Modifier
 ) {
+    // Crisp high-contrast ink paired with a seamless, corner-anchored atmospheric shade
     val counterColor by animateColorAsState(
-        targetValue = when {
-            isDarkMode -> AmberLampCore
-            isPaperBehindCounter -> EInkInkCharcoal
-            else -> EInkPaperLight
-        },
+        targetValue = if (isDarkMode) AmberLampCore else EInkPaperLight,
         animationSpec = tween(durationMillis = 420, easing = SilkyMotionEasing),
         label = "top_right_counter_color"
+    )
+
+    // Gently fades in only when paper rolls behind the top-right corner; completely invisible on pure black backdrop
+    val cornerShadeAlpha by animateFloatAsState(
+        targetValue = when {
+            isPaperBehindCounter && isDarkMode -> 0.72f
+            isPaperBehindCounter -> 0.66f
+            else -> 0f
+        },
+        animationSpec = tween(durationMillis = 520, easing = SilkyMotionEasing),
+        label = "top_right_counter_vignette_alpha"
     )
 
     val alignedCounterTextStyle = remember {
@@ -1890,11 +2051,15 @@ private fun PaperTransparentTopRightCounter(
             fontWeight = FontWeight.Normal,
             fontSize = 14.sp,
             lineHeight = 14.sp,
+            shadow = Shadow(
+                color = Color.Black.copy(alpha = 0.28f),
+                offset = Offset(0f, 1f),
+                blurRadius = 8f
+            ),
             platformStyle = PlatformTextStyle(includeFontPadding = false)
         )
     }
 
-    // No capsule and no shadow under the word counter — crisp, clean typewriter text
     Box(
         modifier = modifier
             .background(Color.Transparent)
@@ -1907,6 +2072,35 @@ private fun PaperTransparentTopRightCounter(
             textDecoration = TextDecoration.Underline,
             color = counterColor,
             modifier = Modifier
+                .drawBehind {
+                    if (cornerShadeAlpha > 0.004f) {
+                        // Anchored gently past the top-right corner with a wide multi-stop Gaussian falloff
+                        // so the dark shade melts seamlessly from the screen edge with zero visible oval boundary
+                        val cornerCenter = Offset(
+                            x = size.width + 18.dp.toPx(),
+                            y = -18.dp.toPx()
+                        )
+                        val radiusX = size.width + 145.dp.toPx()
+                        val radiusY = size.height + 104.dp.toPx()
+                        scale(scaleX = 1f, scaleY = radiusY / radiusX, pivot = cornerCenter) {
+                            drawCircle(
+                                brush = Brush.radialGradient(
+                                    0.00f to Color.Black.copy(alpha = cornerShadeAlpha),
+                                    0.20f to Color.Black.copy(alpha = cornerShadeAlpha * 0.88f),
+                                    0.38f to Color.Black.copy(alpha = cornerShadeAlpha * 0.64f),
+                                    0.56f to Color.Black.copy(alpha = cornerShadeAlpha * 0.34f),
+                                    0.72f to Color.Black.copy(alpha = cornerShadeAlpha * 0.14f),
+                                    0.86f to Color.Black.copy(alpha = cornerShadeAlpha * 0.04f),
+                                    1.00f to Color.Transparent,
+                                    center = cornerCenter,
+                                    radius = radiusX
+                                ),
+                                radius = radiusX,
+                                center = cornerCenter
+                            )
+                        }
+                    }
+                }
                 .padding(horizontal = 2.dp)
                 .testTag("word_count_top_right")
         )
@@ -2154,6 +2348,8 @@ private fun BlinkerOptionDivider() {
 
 @Composable
 private fun PaperBottomFloatingHud(
+    isCapsuleOpen: Boolean,
+    onToggleCapsule: () -> Unit,
     ribbonColor: RibbonInkColor,
     isDarkMode: Boolean,
     isSoundEnabled: Boolean,
@@ -2167,7 +2363,6 @@ private fun PaperBottomFloatingHud(
     onShareClicked: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var isCapsuleOpen by remember { mutableStateOf(false) }
 
     // Slightly frosted dark color for the floating button & capsule bar in both modes,
     // with crisp high-contrast light/amber icons
@@ -2299,10 +2494,13 @@ private fun PaperBottomFloatingHud(
         label = "capsule_toggle_press_scale"
     )
 
-    // Smooth 180-degree rotation so '<' seamlessly becomes '>' when open and stays '>' until pressed
+    // Smooth 180-degree spring rotation so '<' seamlessly glides into '>' with a gentle settle
     val chevronRotationDeg by animateFloatAsState(
         targetValue = if (isCapsuleOpen) 180f else 0f,
-        animationSpec = tween(durationMillis = 340, easing = SilkyMotionEasing),
+        animationSpec = spring(
+            dampingRatio = 0.78f,
+            stiffness = 340f
+        ),
         label = "capsule_chevron_rotation"
     )
 
@@ -2355,15 +2553,33 @@ private fun PaperBottomFloatingHud(
                 visible = isCapsuleOpen,
                 enter = expandHorizontally(
                     expandFrom = Alignment.End,
-                    animationSpec = tween(durationMillis = 340, easing = SilkyMotionEasing)
+                    animationSpec = spring(
+                        dampingRatio = 0.82f,
+                        stiffness = 340f
+                    )
+                ) + slideInHorizontally(
+                    initialOffsetX = { fullWidth -> (fullWidth * 0.22f).roundToInt() },
+                    animationSpec = spring(
+                        dampingRatio = 0.82f,
+                        stiffness = 340f
+                    )
                 ) + fadeIn(
-                    animationSpec = tween(durationMillis = 250, easing = SilkyMotionEasing)
+                    animationSpec = tween(durationMillis = 220, easing = SilkyMotionEasing)
                 ),
                 exit = shrinkHorizontally(
                     shrinkTowards = Alignment.End,
-                    animationSpec = tween(durationMillis = 290, easing = SilkyMotionEasing)
+                    animationSpec = spring(
+                        dampingRatio = 0.94f,
+                        stiffness = 400f
+                    )
+                ) + slideOutHorizontally(
+                    targetOffsetX = { fullWidth -> (fullWidth * 0.20f).roundToInt() },
+                    animationSpec = spring(
+                        dampingRatio = 0.94f,
+                        stiffness = 400f
+                    )
                 ) + fadeOut(
-                    animationSpec = tween(durationMillis = 190, easing = SilkyMotionEasing)
+                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
                 )
             ) {
                 Row(
@@ -2521,7 +2737,7 @@ private fun PaperBottomFloatingHud(
 
             // Floating '<' (open) / '>' (close) Toggle Button — exact 42dp x 42dp proper circle when closed!
             IconButton(
-                onClick = { isCapsuleOpen = !isCapsuleOpen },
+                onClick = onToggleCapsule,
                 interactionSource = toggleInteraction,
                 modifier = Modifier
                     .size(42.dp)
@@ -2611,7 +2827,7 @@ private fun PageSpaceSheetDivider(
             }
         }
         Text(
-            text = "PAGE 0$pageNumber • +500",
+            text = "PAGE 0$pageNumber • +300",
             fontFamily = UnderwoodTypewriterFontFamily,
             fontSize = 11.sp,
             letterSpacing = 1.sp,

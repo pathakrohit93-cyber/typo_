@@ -85,7 +85,7 @@ data class TypewriterUiState(
         get() = fullText.length
 
     val charsPerPage: Int
-        get() = 500
+        get() = 300
 
     val pageExpansionThreshold: Int
         get() = 0
@@ -264,7 +264,16 @@ class TypewriterViewModel(
             val lastNewline = textBeforeCursor.lastIndexOf('\n')
             val newCol = if (lastNewline == -1) textBeforeCursor.length else textBeforeCursor.length - lastNewline - 1
 
+            val charsPerPage = oldState.charsPerPage
+            val oldPageIdx = oldText.length / charsPerPage
+            val newPageIdx = newText.length / charsPerPage
+            val crossedNewPageBoundary = newText.length > oldText.length && newPageIdx > oldPageIdx
+
             when {
+                crossedNewPageBoundary -> {
+                    lineBreakTriggered = true
+                    soundEngine.playCarriageReturn()
+                }
                 typedChar == '\n' -> {
                     lineBreakTriggered = true
                     soundEngine.playCarriageReturn()

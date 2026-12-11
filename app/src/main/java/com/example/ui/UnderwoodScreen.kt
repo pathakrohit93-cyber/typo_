@@ -444,6 +444,9 @@ private fun HomeAllNotesScreen(
                 )
             }
 
+            val dateFormatter = remember { SimpleDateFormat("dd/MM", Locale.getDefault()) }
+            val timeFormatter = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
             LazyColumn(
                 contentPadding = PaddingValues(top = 4.dp, bottom = 92.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -454,6 +457,10 @@ private fun HomeAllNotesScreen(
                 itemsIndexed(notes, key = { _, note -> note.id }) { index, note ->
                     val isSelected = note.id == currentNoteId
                     val charCount = note.content.length
+                    val formattedDateTime = remember(note.updatedAt) {
+                        val noteDate = Date(note.updatedAt)
+                        "${dateFormatter.format(noteDate)}  ${timeFormatter.format(noteDate)}"
+                    }
                     val cardInteraction = remember { MutableInteractionSource() }
                     val isCardPressed by cardInteraction.collectIsPressedAsState()
                     val cardScale by animateFloatAsState(
@@ -546,19 +553,37 @@ private fun HomeAllNotesScreen(
 
                                 Spacer(modifier = Modifier.height(12.dp))
 
-                                // 2. Page Footer: Total count (not /500), Active Sheet indicator, and Delete option
+                                // 2. Page Footer: Character count, dd/MM date & HH:mm time, Active indicator, and Delete option
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "$charCount",
-                                        fontFamily = UnderwoodTypewriterFontFamily,
-                                        fontSize = 11.sp,
-                                        color = EInkInkCharcoal.copy(alpha = 0.70f),
-                                        modifier = Modifier.testTag("note_total_count_${note.id}")
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "$charCount",
+                                            fontFamily = UnderwoodTypewriterFontFamily,
+                                            fontSize = 11.sp,
+                                            color = EInkInkCharcoal.copy(alpha = 0.70f),
+                                            modifier = Modifier.testTag("note_total_count_${note.id}")
+                                        )
+                                        Text(
+                                            text = "·",
+                                            fontFamily = UnderwoodTypewriterFontFamily,
+                                            fontSize = 11.sp,
+                                            color = EInkInkCharcoal.copy(alpha = 0.40f)
+                                        )
+                                        Text(
+                                            text = formattedDateTime,
+                                            fontFamily = UnderwoodTypewriterFontFamily,
+                                            fontSize = 11.sp,
+                                            color = EInkInkCharcoal.copy(alpha = 0.62f),
+                                            modifier = Modifier.testTag("note_timestamp_${note.id}")
+                                        )
+                                    }
 
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
@@ -576,7 +601,7 @@ private fun HomeAllNotesScreen(
                                                     modifier = Modifier.size(12.dp)
                                                 )
                                                 Text(
-                                                    text = "ACTIVE SHEET",
+                                                    text = "ACTIVE",
                                                     fontFamily = UnderwoodTypewriterFontFamily,
                                                     fontSize = 10.5.sp,
                                                     color = TypewriterInkCrimson
